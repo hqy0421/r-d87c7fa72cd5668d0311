@@ -6,7 +6,7 @@ import { issueArticle, issueDescription } from "../help/publication.js";
 import { changePlan, positionArticle } from "../packet/plan.js";
 import { sealPacket } from "../packet/delivery.js";
 import { readCurrentDelivery } from "../packet/revalidation.js";
-import { admitBookmark, openReceipt } from "../history/shelf.js";
+import { admitBookmark, confirmAdmission, openReceipt } from "../history/shelf.js";
 import { decisionText } from "../policy/decision.js";
 
 export const STORAGE_KEY = "redirect-budget.desk.v1";
@@ -140,10 +140,27 @@ export class DeskSession {
     return this.transaction("history", id, "接纳书签", state => {
       const bookmark = oneOfRows(state.history.bookmarks, id, "书签");
       const result = admitBookmark(this.catalog, bookmark, state.history.receipts);
-      if (result.ok && !result.reused) state.history.receipts.push(result.receipt);
+      if (result.ok && result.stage === "accepted") state.history.receipts.push(result.receipt);
+      const detail = !result.ok
+        ? decisionText(result.review.decision)
+        : result.stage === "confirm"
+          ? bookmark.label + " · 当前去处变为 " + result.confirmation.destinationId + "，请确认改收"
+          : bookmark.label + " · 认领号 " + result.receipt.serial;
+      return { ...result, detail };
+    });
+  }
+
+  confirmAccept(id, confirmation) {
+    return this.transaction("history", id, "确认改收", state => {
+      const bookmark = oneOfRows(state.history.bookmarks, id, "书签");
+      const result = confirmAdmission(this.catalog, bookmark, state.history.receipts, confirmation);
+      if (result.ok) {
+        const index = state.history.receipts.findIndex(row => row.bookmark === id);
+        state.history.receipts[index] = result.receipt;
+      }
       const detail = result.ok
-        ? bookmark.label + " · 认领号 " + result.receipt.serial
-        : decisionText(result.review.decision);
+        ? bookmark.label + " · 改收到 " + result.confirmation.destinationId + " · 认领号 " + result.receipt.serial
+        : result.detail;
       return { ...result, detail };
     });
   }
@@ -155,6 +172,22 @@ export class DeskSession {
       const result = openReceipt(this.catalog, receipt);
       return { ...result, ok: result.opened, detail: decisionText(result.decision) };
     });
+  }
+
+  // 测试与复查入口：按当前登记册重新复核接纳，不改变任何已保存记录。
+  admitOnCurrent(id) {
+    const bookmark = oneOfRows(this.state.history.bookmarks, id, "书签");
+    return admitBookmark(this.catalog, bookmark, this.state.history.receipts);
+  }
+
+  confirmOnCurrent(id, confirmation) {
+    const bookmark = oneOfRows(this.state.history.bookmarks, id, "书签");
+    const result = confirmAdmission(this.catalog, bookmark, this.state.history.receipts, confirmation);
+    if (result.ok) {
+      const index = this.state.history.receipts.findIndex(row => row.bookmark === id);
+      this.state.history.receipts[index] = result.receipt;
+    }
+    return result;
   }
 
   changeRoute(id, status, note) {

@@ -229,6 +229,7 @@ try {
   await recordStage("reopened");
 
   await nav("catalog");
+  await client.click(".choice", "入门导览");
   await client.click(".folded > summary", "变更页面状态");
   const stateChange = await client.evaluate(`(() => {
     const detail = [...document.querySelectorAll("details")].find(node => node.firstChild.textContent === "变更页面状态");
@@ -252,14 +253,65 @@ try {
   await client.click("#open-bookmark");
   await contains("#notice", "暂停使用");
   await recordStage("held-after-state-change");
+
+  // 目录更正：start-here 唯一改指到 paper-copy#start，已认领书签需要确认改收。
+  // 放在交付复审之后，避免新增章节占用改变前半段资料包预算核对。
+  await client.evaluate(`(() => {
+    const key = "redirect-budget.desk.v1";
+    const state = JSON.parse(localStorage.getItem(key));
+    state.catalog.names = state.catalog.names.filter(entry => entry.term !== "start-here");
+    state.catalog.names.push(
+      { id: "updated-start-1", term: "start-here", ledger: "handbook", route: "paper-copy", note: "目录更正一" },
+      { id: "updated-start-2", term: "start-here", ledger: "service-desk", route: "paper-copy", note: "目录更正二" }
+    );
+    const paper = state.catalog.routes.find(row => row.id === "paper-copy");
+    if (!paper.sections.some(section => section.id === "start")) {
+      paper.sections.push({ id: "start", title: "开始", units: 2 });
+    }
+    localStorage.setItem(key, JSON.stringify(state));
+  })()`);
   await client.send("Page.reload");
   await client.waitFor('document.documentElement.dataset.ready === "true" && document.readyState === "complete"');
-  await contains("main", "当前受限");
+  await client.click(".choice", "入门导览卡");
+  await client.click("#accept-bookmark");
+  await contains("#notice", "请确认改收");
+  await contains("main", "paper-copy#start");
+  await recordStage("reroute-needs-confirmation");
+  // 未确认前，书架记录不动，复开仍回旧去处（welcome 仍暂停，故提示受限而非改指）。
+  const stillWelcome = await client.evaluate(
+    'JSON.parse(localStorage.getItem("redirect-budget.desk.v1")).history.receipts[0].destination.key');
+  assert.equal(stillWelcome, "welcome");
+  await client.click("#confirm-reroute");
+  await contains("#notice", "改收到 paper-copy#start");
+  await recordStage("reroute-confirmed");
+  const afterReroute = await client.evaluate(`(() => {
+    const state = JSON.parse(localStorage.getItem("redirect-budget.desk.v1"));
+    const receipt = state.history.receipts[0];
+    return {
+      destination: receipt.destination.key,
+      serial: receipt.serial,
+      history: receipt.history.map(claim => claim.destination.key),
+      receipts: state.history.receipts.length,
+    };
+  })()`);
+  assert.deepEqual(afterReroute, {
+    destination: "paper-copy", serial: 1, history: ["welcome"], receipts: 1,
+  });
+  await client.click("#open-bookmark");
+  const reopenedPage = await client.evaluate(
+    'document.querySelector(".panel h4")?.textContent');
+  assert.ok(reopenedPage.includes("柜台手册"), reopenedPage);
+  await contains("main", "查询前后认领（2 次）");
+  await recordStage("reopened-new-destination");
+
+  await client.send("Page.reload");
+  await client.waitFor('document.documentElement.dataset.ready === "true" && document.readyState === "complete"');
+  await contains("main", "查询前后认领（2 次）");
   const persisted = await client.evaluate(`(() => {
     const data = JSON.parse(localStorage.getItem("redirect-budget.desk.v1"));
     return {editions:data.editions.length, deliveries:data.shipments.length, receipts:data.history.receipts.length, events:data.events.length};
   })()`);
-  assert.deepEqual(persisted, { editions: 2, deliveries: 1, receipts: 1, events: 10 });
+  assert.deepEqual(persisted, { editions: 2, deliveries: 1, receipts: 1, events: 13 });
   await recordStage("reload-retained-state", "h2");
 
   assert.deepEqual(client.errors, []);

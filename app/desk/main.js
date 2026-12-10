@@ -59,6 +59,7 @@ class Workbench {
     this.message = null;
     this.inspectResult = null;
     this.opening = null;
+    this.pendingConfirm = null;
   }
 
   selected(kind, items) {

@@ -22,7 +22,7 @@ export function readReceipt(raw) {
   if (destination.kind !== "route") {
     throw new InputError("认领记录", "已认领书签需要确定的本站页面");
   }
-  return {
+  const receipt = {
     bookmark: identifier(raw.bookmark, "已认领书签"),
     serial: integer(raw.serial, "认领号", 1, 1000000),
     ledger: identifier(raw.ledger, "来源分册"),
@@ -33,6 +33,23 @@ export function readReceipt(raw) {
     scope: readScope(raw.scope),
     revision: integer(raw.revision, "认领登记册", 1, 1000000),
     evidence: list(raw.evidence, "所据凭证", 500).map(id => identifier(id, "凭证标识")),
+  };
+  if (raw.history === undefined) return receipt;
+  receipt.history = list(raw.history, "认领沿革", 200).map(readClaim);
+  return receipt;
+}
+
+export function readClaim(raw) {
+  record(raw, "认领沿革");
+  const destination = readLink(raw.destination);
+  if (destination.kind !== "route") {
+    throw new InputError("认领沿革", "认领去向需要确定的本站页面");
+  }
+  return {
+    serial: integer(raw.serial, "沿革认领号", 1, 1000000),
+    revision: integer(raw.revision, "沿革登记册", 1, 1000000),
+    destination,
+    evidence: list(raw.evidence, "沿革凭证", 500).map(id => identifier(id, "凭证标识")),
   };
 }
 

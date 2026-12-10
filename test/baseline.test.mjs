@@ -9,7 +9,7 @@ import { reviewArticle, latestEdition } from "../app/help/publication.js";
 import { checkEditionContinuity } from "../app/help/continuity.js";
 import { reviewPacket, shipmentManifest } from "../app/packet/delivery.js";
 import { reviewStoredDelivery } from "../app/packet/revalidation.js";
-import { reviewBookmark } from "../app/history/shelf.js";
+import { reviewBookmark, admitBookmark, confirmAdmission } from "../app/history/shelf.js";
 import { receiptContinuity } from "../app/history/inspection.js";
 import { DeskSession, STORAGE_KEY } from "../app/desk/session.js";
 import { readWorkspace, parseWorkspace } from "../app/desk/workspace.js";
@@ -225,4 +225,139 @@ test("previewing a route state change computes downstream outcomes before commit
   assert.ok(impact.impacts.some(row => row.flow === "plans" && row.beforeUsed === 6 && row.afterUsed === 3));
   assert.ok(impact.impacts.some(row => row.flow === "receipts" && row.id === "begin-card" && !row.after));
   assert.deepEqual(desk.state, before);
+});
+
+// 构造一份把 start-here 唯一改指到 paper-copy#start 的登记册（目录更正）。
+function correctedCatalog(catalog) {
+  const raw = structuredClone(catalog);
+  raw.names = raw.names.filter(entry => entry.term !== "start-here");
+  raw.names.push(
+    { id: "updated-start-1", term: "start-here", ledger: "handbook", route: "paper-copy", note: "目录更正一" },
+    { id: "updated-start-2", term: "start-here", ledger: "service-desk", route: "paper-copy", note: "目录更正二" },
+  );
+  raw.routes.find(row => row.id === "paper-copy").sections.push({ id: "start", title: "开始", units: 2 });
+  return raw;
+}
+
+test("re-admitting while the confirmed destination is unchanged reuses the original receipt", () => {
+  const desk = session();
+  const first = desk.accept("begin-card");
+  assert.equal(first.stage, "accepted");
+  // 登记册发生无关更正（版本前进），但 begin-card 的唯一去处仍是 welcome#start。
+  desk.changeRoute("notice-board", "paused", "无关更正");
+  const again = desk.admitOnCurrent("begin-card");
+  assert.equal(again.stage, "reused");
+  assert.equal(again.reused, true);
+  assert.equal(again.receipt.serial, first.receipt.serial);
+  assert.equal(desk.state.history.receipts.length, 1);
+});
+
+test("a corrected unique destination requires explicit confirmation and is not silently moved", () => {
+  const desk = session();
+  const { receipt: original } = desk.accept("begin-card");
+  assert.deepEqual(original.destination, link("welcome", "start"));
+  desk.state.catalog = correctedCatalog(desk.state.catalog);
+  desk.catalog = new Catalog(desk.state.catalog);
+  const pending = desk.admitOnCurrent("begin-card");
+  assert.equal(pending.ok, true);
+  assert.equal(pending.stage, "confirm");
+  assert.equal(pending.confirmation.destinationId, "paper-copy#start");
+  // 未确认前，书架记录不动，复开仍回旧去处。
+  assert.equal(desk.state.history.receipts[0].destination.key, "welcome");
+  assert.equal(desk.open("begin-card").page.id, "welcome");
+  // 没有确认令牌不能改收。
+  const refused = desk.confirmOnCurrent("begin-card", null);
+  assert.equal(refused.ok, false);
+  assert.equal(desk.state.history.receipts[0].destination.key, "welcome");
+});
+
+test("confirming the specific destination reroutes the shelf record and keeps the prior claim readable", () => {
+  const desk = session();
+  desk.accept("begin-card");
+  desk.state.catalog = correctedCatalog(desk.state.catalog);
+  desk.catalog = new Catalog(desk.state.catalog);
+  const pending = desk.admitOnCurrent("begin-card");
+  const done = desk.confirmOnCurrent("begin-card", pending.confirmation);
+  assert.equal(done.ok, true);
+  assert.equal(done.stage, "rerouted");
+  const receipt = desk.state.history.receipts[0];
+  assert.equal(desk.state.history.receipts.length, 1);
+  assert.deepEqual(receipt.destination, link("paper-copy", "start"));
+  assert.equal(receipt.serial, done.receipt.serial);
+  // 复开实际到新去处。
+  assert.equal(desk.open("begin-card").page.id, "paper-copy");
+  // 旧认领仍可在沿革中查询。
+  assert.equal(receipt.history.length, 1);
+  assert.deepEqual(receipt.history[0].destination, link("welcome", "start"));
+  assert.equal(receipt.history[0].serial, receipt.serial);
+  // 副本仍能通过完整格式校验。
+  assert.doesNotThrow(() => parseWorkspace(JSON.stringify(desk.state)));
+});
+
+test("a failed current review during re-admission leaves the original shelf record in place", () => {
+  const desk = session();
+  desk.accept("begin-card");
+  const raw = correctedCatalog(desk.state.catalog);
+  raw.routes.find(row => row.id === "paper-copy").state = "paused";
+  desk.state.catalog = raw;
+  desk.catalog = new Catalog(raw);
+  const held = desk.admitOnCurrent("begin-card");
+  assert.equal(held.ok, false);
+  assert.equal(held.stage, "held");
+  assert.deepEqual(held.review.decision.reasons, ["paused"]);
+  assert.equal(desk.state.history.receipts[0].destination.key, "welcome");
+  // 原记录仍可用于既有复开（welcome 仍可用）。
+  assert.equal(desk.open("begin-card").page.id, "welcome");
+});
+
+test("a stale confirmation whose destination changed again is rejected and preserves the shelf record", () => {
+  const desk = session();
+  desk.accept("begin-card");
+  const firstCorrection = correctedCatalog(desk.state.catalog);
+  desk.state.catalog = firstCorrection;
+  desk.catalog = new Catalog(firstCorrection);
+  const pending = desk.admitOnCurrent("begin-card");
+  // 值班员确认前，目录又更正：start-here 改指唯一的 delivery#start。
+  const second = structuredClone(firstCorrection);
+  second.names = second.names.filter(entry => entry.term !== "start-here");
+  second.names.push({ id: "updated-start-3", term: "start-here", ledger: "handbook",
+    route: "delivery", note: "目录再更正" });
+  second.routes.find(row => row.id === "delivery").sections.push({ id: "start", title: "开始", units: 1 });
+  desk.state.catalog = second;
+  desk.catalog = new Catalog(second);
+  const stale = desk.confirmOnCurrent("begin-card", pending.confirmation);
+  assert.equal(stale.ok, false);
+  assert.equal(stale.stage, "changed");
+  assert.equal(desk.state.history.receipts[0].destination.key, "welcome");
+  assert.equal(desk.open("begin-card").page.id, "welcome");
+  // 用当前去处重新发起确认后才能改收。
+  const fresh = desk.admitOnCurrent("begin-card");
+  assert.equal(fresh.confirmation.destinationId, "delivery#start");
+  const done = desk.confirmOnCurrent("begin-card", fresh.confirmation);
+  assert.equal(done.ok, true);
+  assert.equal(desk.state.history.receipts[0].destination.key, "delivery");
+});
+
+test("reroute history accumulates across multiple confirmed corrections", () => {
+  const desk = session();
+  desk.accept("begin-card");
+  const firstCorrection = correctedCatalog(desk.state.catalog);
+  desk.state.catalog = firstCorrection;
+  desk.catalog = new Catalog(firstCorrection);
+  let pending = desk.admitOnCurrent("begin-card");
+  desk.confirmOnCurrent("begin-card", pending.confirmation);
+  const second = structuredClone(firstCorrection);
+  second.names = second.names.filter(entry => entry.term !== "start-here");
+  second.names.push({ id: "updated-start-3", term: "start-here", ledger: "handbook",
+    route: "delivery", note: "目录再更正" });
+  second.routes.find(row => row.id === "delivery").sections.push({ id: "start", title: "开始", units: 1 });
+  desk.state.catalog = second;
+  desk.catalog = new Catalog(second);
+  pending = desk.admitOnCurrent("begin-card");
+  assert.equal(pending.confirmation.destinationId, "delivery#start");
+  desk.confirmOnCurrent("begin-card", pending.confirmation);
+  const receipt = desk.state.history.receipts[0];
+  assert.deepEqual(receipt.history.map(claim => claim.destination.key), ["welcome", "paper-copy"]);
+  assert.equal(receipt.destination.key, "delivery");
+  assert.equal(receipt.history.length, 2);
 });
